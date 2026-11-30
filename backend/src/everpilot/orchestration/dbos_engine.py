@@ -3,10 +3,19 @@
 Import this module only when DATABASE_URL is configured: DBOS checkpoints
 workflow state in Postgres. Workflows wrap the plain handlers — orchestration
 stays a thin shell around engine-agnostic logic.
+
+Lifecycle (DBOS 3): ``init_dbos`` constructs DBOS while the app is built;
+``launch_dbos`` runs from the app lifespan after services are bound. Launch
+applies DBOS system-database migrations, recovers pending workflows, and only
+then can queues and schedules be persisted, because DBOS 3 stores both in the
+system database. ``shutdown_dbos`` runs when the lifespan exits.
 """
 
+import asyncio
 import logging
+import re
 from datetime import datetime
+from typing import Any
 
 from dbos import DBOS, DBOSConfig, Queue
 from fastapi import FastAPI
@@ -19,7 +28,15 @@ logger = logging.getLogger(__name__)
 
 #: Webhook events queue. Partitioned per repository once tasks carry a repo
 #: key (M2); for M0 a global concurrency cap bounds burst processing.
-webhook_queue = Queue("github-webhook-events", concurrency=10)
+WEBHOOK_QUEUE_NAME = "github-webhook-events"
+WEBHOOK_QUEUE_GLOBAL_CONCURRENCY = 10
+
+#: Daily dependency sweep, off the :00 mark (roadmap M3).
+SCHEDULED_SCAN_NAME = "scheduled-dependency-scan"
+SCHEDULED_SCAN_CRON = "23 6 * * *"
+
+#: Set by ``launch_dbos`` from the system-database registration.
+webhook_queue: Queue | None = None
 
 # Set by the bind_* functions during app startup. DBOS recovery can replay
 # workflows before the lifespan runs, so unbound-state must fail (and retry),
@@ -71,10 +88,14 @@ async def _scheduled_scan_step() -> int:
     return await run_scheduled_scan()
 
 
-@DBOS.scheduled("23 6 * * *")  # daily, off the :00 mark
 @DBOS.workflow()
-async def scheduled_dependency_scan(scheduled_time: datetime, actual_time: datetime) -> None:
-    """Daily dependency sweep across all non-suspended installations (roadmap M3)."""
+async def scheduled_dependency_scan(scheduled_time: datetime, context: Any) -> None:
+    """Daily dependency sweep across all non-suspended installations (roadmap M3).
+
+    DBOS 3 schedules call ``(scheduled_time, context)``. Runs started by DBOS 2
+    passed ``(scheduled_time, actual_time)``; the second argument is unused, so
+    those recover unchanged.
+    """
     await _scheduled_scan_step()
 
 
@@ -82,18 +103,55 @@ class DBOSEventDispatcher:
     """Enqueues events as durable DBOS workflows."""
 
     async def dispatch(self, event: str, payload: dict) -> None:  # type: ignore[type-arg]
-        webhook_queue.enqueue(process_github_event, event, payload)
+        if webhook_queue is None:
+            raise RuntimeError("DBOS not launched yet — webhook queue unregistered")
+        await webhook_queue.enqueue_async(process_github_event, event, payload)
+
+
+def dbos_app_name(app_name: str) -> str:
+    """DBOS app names allow only lowercase letters, digits, ``-`` and ``_``."""
+    return re.sub(r"[^a-z0-9_-]+", "-", app_name.lower()).strip("-")
 
 
 def init_dbos(app: FastAPI, app_name: str, database_url: str) -> DBOSEventDispatcher:
-    """Configure DBOS against the FastAPI app; DBOS launches with the app lifespan."""
+    """Construct DBOS; the app lifespan launches it via ``launch_dbos``."""
     config: DBOSConfig = {
-        "name": app_name,
+        "name": dbos_app_name(app_name),
         "system_database_url": database_url,
     }
-    DBOS(fastapi=app, config=config)
-    logger.info("DBOS configured (queue=%s)", webhook_queue.name)
+    DBOS(config=config)
+    app.state.dbos_configured = True
+    logger.info("DBOS configured (queue=%s)", WEBHOOK_QUEUE_NAME)
     return DBOSEventDispatcher()
+
+
+async def launch_dbos() -> None:
+    """Launch DBOS, then persist the webhook queue and the daily scan schedule.
+
+    Call after ``bind_services`` so recovered workflows find their services.
+    """
+    global webhook_queue
+    await asyncio.to_thread(DBOS.launch)
+    webhook_queue = await DBOS.register_queue_async(
+        WEBHOOK_QUEUE_NAME, global_concurrency=WEBHOOK_QUEUE_GLOBAL_CONCURRENCY
+    )
+    await DBOS.apply_schedules_async(
+        [
+            {
+                "schedule_name": SCHEDULED_SCAN_NAME,
+                "workflow_fn": scheduled_dependency_scan,
+                "schedule": SCHEDULED_SCAN_CRON,
+            }
+        ]
+    )
+    logger.info("DBOS launched (queue=%s, schedule=%s)", WEBHOOK_QUEUE_NAME, SCHEDULED_SCAN_NAME)
+
+
+async def shutdown_dbos() -> None:
+    """Stop DBOS workers when the app shuts down."""
+    global webhook_queue
+    await asyncio.to_thread(DBOS.destroy)
+    webhook_queue = None
 
 
 def bind_services(
