@@ -59,6 +59,7 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Everpilot API v%s starting in %s mode", __version__, settings.app_env)
         pool = None
+        dbos_launched = False
         if settings.database_url:
             pool = create_pool(settings.database_url)
             await pool.open(wait=True)
@@ -84,9 +85,16 @@ def create_app() -> FastAPI:
                 app.state.installation_service, app.state.dependency_scan_service
             )
             logger.info("Connected to Postgres")
+            if getattr(app.state, "dbos_configured", False):
+                await dbos_engine.launch_dbos()
+                dbos_launched = True
         else:
             logger.warning("DATABASE_URL not set — using in-memory store (development only)")
         yield
+        if dbos_launched:
+            from everpilot.orchestration import dbos_engine
+
+            await dbos_engine.shutdown_dbos()
         if pool is not None:
             await pool.close()
         logger.info("Everpilot API shutting down")

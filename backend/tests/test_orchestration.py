@@ -27,14 +27,59 @@ async def test_inline_dispatcher_ignores_unknown_events() -> None:
 
 
 def test_dbos_queue_configuration() -> None:
-    assert dbos_engine.webhook_queue.name == "github-webhook-events"
+    assert dbos_engine.WEBHOOK_QUEUE_NAME == "github-webhook-events"
+    assert dbos_engine.WEBHOOK_QUEUE_GLOBAL_CONCURRENCY == 10
+    assert dbos_engine.SCHEDULED_SCAN_CRON == "23 6 * * *"
+
+
+def test_dbos_app_name_is_valid() -> None:
+    assert dbos_engine.dbos_app_name("Everpilot") == "everpilot"
+    assert dbos_engine.dbos_app_name("Ever Pilot (alfa)") == "ever-pilot-alfa"
+
+
+async def test_launch_dbos_registers_queue_and_schedule(monkeypatch) -> None:
+    calls: list[tuple] = []
+    sentinel_queue = object()
+
+    def fake_launch() -> None:
+        calls.append(("launch",))
+
+    async def fake_register(name, **kwargs):
+        calls.append(("register_queue", name, kwargs))
+        return sentinel_queue
+
+    async def fake_apply(schedules):
+        calls.append(("apply_schedules", schedules))
+
+    monkeypatch.setattr(dbos_engine.DBOS, "launch", fake_launch)
+    monkeypatch.setattr(dbos_engine.DBOS, "register_queue_async", fake_register)
+    monkeypatch.setattr(dbos_engine.DBOS, "apply_schedules_async", fake_apply)
+    monkeypatch.setattr(dbos_engine, "webhook_queue", None)
+
+    await dbos_engine.launch_dbos()
+
+    assert calls[0] == ("launch",)
+    assert calls[1] == ("register_queue", "github-webhook-events", {"global_concurrency": 10})
+    (schedule,) = calls[2][1]
+    assert schedule["schedule_name"] == "scheduled-dependency-scan"
+    assert schedule["schedule"] == "23 6 * * *"
+    assert schedule["workflow_fn"] is dbos_engine.scheduled_dependency_scan
+    assert dbos_engine.webhook_queue is sentinel_queue
+
+
+async def test_dispatch_before_launch_raises(monkeypatch) -> None:
+    import pytest
+
+    monkeypatch.setattr(dbos_engine, "webhook_queue", None)
+    with pytest.raises(RuntimeError, match="not launched"):
+        await dbos_engine.DBOSEventDispatcher().dispatch("push", {})
 
 
 async def test_dbos_dispatcher_enqueues_durable_workflow(monkeypatch) -> None:
     enqueued: list[tuple] = []
 
     class StubQueue:
-        def enqueue(self, fn, *args):
+        async def enqueue_async(self, fn, *args):
             enqueued.append((fn, args))
 
     monkeypatch.setattr(dbos_engine, "webhook_queue", StubQueue())
